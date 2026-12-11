@@ -1,0 +1,108 @@
+name: publish
+
+# The npm package `chatdsh` trusts exactly one identity:
+#   repository   Cyberbolt/ChatDSH
+#   workflow     publish.yml
+# so every publish must run from this file on the default branch, which the
+# first step enforces: `workflow_dispatch` can be started from any ref.
+#
+# This first version exists to validate that trust and to hold the package
+# name: it publishes a tiny placeholder version (0.0.0-bootstrap.<run number>)
+# built from this repository's README. Replace the assemble/publish steps with
+# the real build pipeline once the project has code.
+on:
+  push:
+    branches: [main]
+  # Manual retry path: dispatch from main so the tree that publishes is the
+  # tree reviewers merged.
+  workflow_dispatch:
+
+# OIDC trusted publishing: id-token is what npm exchanges for a short-lived
+# credential bound to this repository and this workflow filename.
+permissions:
+  id-token: write
+  contents: read
+
+# One publish at a time, so a queued run sees the previous run's version.
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NPM_CONFIG_REGISTRY: https://registry.npmjs.org
+    steps:
+      - name: Require the default branch
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::publish runs from refs/heads/main only (got ${GITHUB_REF})"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing needs npm >= 11.5.1; older CLIs silently fall back
+      # to token auth and fail with E404/E401 instead of saying why.
+      - name: Require a CLI with trusted publishing
+        run: |
+          npm --version
+          node -e '
+            const [major = 0, minor = 0] = process.argv[1].split(".").map(Number);
+            if (major < 11 || (major === 11 && minor < 5)) {
+              console.error(`npm ${process.argv[1]} cannot publish with OIDC; bump npm`);
+              process.exit(1);
+            }
+          ' "$(npm --version)"
+
+      - name: Report the OIDC identity npm will see
+        run: |
+          echo "repository:   ${{ github.repository }}"
+          echo "workflow_ref: ${{ github.workflow_ref }}"
+          echo "actor:        ${{ github.actor }}"
+
+      - name: Assemble the placeholder package
+        env:
+          VERSION: 0.0.0-bootstrap.${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pkg"
+          node -e '
+            const fs = require("node:fs");
+            const pkg = {
+              name: "chatdsh",
+              version: process.env.VERSION,
+              stub: true,
+              description: "Reserved name: placeholder for the ChatDSH project",
+              repository: {
+                type: "git",
+                url: "git+https://github.com/Cyberbolt/ChatDSH.git",
+              },
+              homepage: "https://github.com/Cyberbolt/ChatDSH#readme",
+              bugs: { url: "https://github.com/Cyberbolt/ChatDSH/issues" },
+              license: "MIT",
+              author: "Cyberbolt",
+            };
+            fs.writeFileSync(`${process.env.RUNNER_TEMP}/pkg/package.json`, JSON.stringify(pkg, null, 2) + "\n");
+          '
+          cp README.md "$RUNNER_TEMP/pkg/README.md"
+
+      # A rerun of the same workflow run reuses its run number; skipping an
+      # already-published version keeps that harmless.
+      - name: Publish with OIDC
+        env:
+          VERSION: 0.0.0-bootstrap.${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if npm view "chatdsh@$VERSION" version >/dev/null 2>&1; then
+            echo "$VERSION is already on the registry; nothing to publish"
+            exit 0
+          fi
+          npm publish "$RUNNER_TEMP/pkg" --tag latest --access public --provenance
