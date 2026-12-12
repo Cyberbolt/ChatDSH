@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "ChatDSH",
+    "description": "新增一个可选的 Chat 预设：只有 web_search、web_fetch 与沙箱里的 Python 解释器，没有工作区、文件系统、shell 或任何其他工具。其他一切保持不变——内置预设、默认预设、权限、沙箱与工作目录都是原样，卸载后这个预设随之消失。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

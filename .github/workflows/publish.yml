@@ -6,13 +6,15 @@ name: publish
 # so every publish must run from this file on the default branch, which the
 # first step enforces: `workflow_dispatch` can be started from any ref.
 #
-# This first version exists to validate that trust and to hold the package
-# name: it publishes a tiny placeholder version (0.0.0-bootstrap.<run number>)
-# built from this repository's README. Replace the assemble/publish steps with
-# the real build pipeline once the project has code.
+# The job itself refuses every other ref, and a tag must name the version it
+# ships. Publishing is version-driven: a run publishes whatever version the checked
+# out `package.json` declares, in the tested tree. A version already on the
+# registry is skipped rather than overwritten. Tag pushes publish only when the
+# tag names the same version, so `v0.1.0` publishes 0.1.0 and nothing else.
 on:
   push:
     branches: [main]
+    tags: ['v*']
   # Manual retry path: dispatch from main so the tree that publishes is the
   # tree reviewers merged.
   workflow_dispatch:
@@ -30,15 +32,20 @@ concurrency:
 
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       NPM_CONFIG_REGISTRY: https://registry.npmjs.org
     steps:
-      - name: Require the default branch
+      - name: Require a v* tag to name the package version
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
-            echo "::error::publish runs from refs/heads/main only (got ${GITHUB_REF})"
+          set -euo pipefail
+          tag_version="${GITHUB_REF#refs/tags/v}"
+          package_version="$(node -p "require('./package.json').version")"
+          if [ "$tag_version" != "$package_version" ]; then
+            echo "::error::tag v${tag_version} does not match package.json ${package_version}"
             exit 1
           fi
 
@@ -48,6 +55,7 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+          cache: npm
 
       # Trusted publishing needs npm >= 11.5.1; older CLIs silently fall back
       # to token auth and fail with E404/E401 instead of saying why.
@@ -68,41 +76,32 @@ jobs:
           echo "workflow_ref: ${{ github.workflow_ref }}"
           echo "actor:        ${{ github.actor }}"
 
-      - name: Assemble the placeholder package
-        env:
-          VERSION: 0.0.0-bootstrap.${{ github.run_number }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/pkg"
-          node -e '
-            const fs = require("node:fs");
-            const pkg = {
-              name: "chatdsh",
-              version: process.env.VERSION,
-              stub: true,
-              description: "Reserved name: placeholder for the ChatDSH project",
-              repository: {
-                type: "git",
-                url: "git+https://github.com/Cyberbolt/ChatDSH.git",
-              },
-              homepage: "https://github.com/Cyberbolt/ChatDSH#readme",
-              bugs: { url: "https://github.com/Cyberbolt/ChatDSH/issues" },
-              license: "MIT",
-              author: "Cyberbolt",
-            };
-            fs.writeFileSync(`${process.env.RUNNER_TEMP}/pkg/package.json`, JSON.stringify(pkg, null, 2) + "\n");
-          '
-          cp README.md "$RUNNER_TEMP/pkg/README.md"
+      # The published tarball is the tested one: same lockfile, same suite.
+      - name: Install
+        run: npm ci
 
-      # A rerun of the same workflow run reuses its run number; skipping an
+      - name: Type-check the sources and the test suite
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: The committed build matches the sources
+        run: git diff --exit-code -- lib
+
+      - name: Report the package that will be published
+        run: |
+          echo "version: $(node -p "require('./package.json').version")"
+          npm pack --dry-run
+
+      # A rerun of the same workflow run reuses its version; skipping an
       # already-published version keeps that harmless.
       - name: Publish with OIDC
-        env:
-          VERSION: 0.0.0-bootstrap.${{ github.run_number }}
         run: |
           set -euo pipefail
-          if npm view "chatdsh@$VERSION" version >/dev/null 2>&1; then
-            echo "$VERSION is already on the registry; nothing to publish"
+          version="$(node -p "require('./package.json').version")"
+          if npm view "chatdsh@${version}" version >/dev/null 2>&1; then
+            echo "chatdsh@${version} is already on the registry; nothing to publish"
             exit 0
           fi
-          npm publish "$RUNNER_TEMP/pkg" --tag latest --access public --provenance
+          npm publish --access public --provenance

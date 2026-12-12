@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "ChatDSH",
+    "description": "Adds an optional Chat preset: web search and fetch plus a sandboxed Python interpreter, and no workspace, file, shell, or other tools. Nothing else changes — the shipped presets, the default preset, permissions, the sandbox, and the working directory stay exactly as they are, and removing the bundle removes the preset again.",
+    "detail": "docs/DETAIL.md"
+  }
+}
