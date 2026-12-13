@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DEFAULT_CONFIG } from '../lib/config.js'
+import { IMPORTABLE_MODULES } from '../lib/monty-subset.js'
 import { CHAT_TOOLS } from '../lib/restrict.js'
 import type { Interpreter, RunOptions, RunPythonOutput } from '../lib/interpreter.js'
 import { createRunPythonTool, TOOL_NAME } from '../lib/tool.js'
@@ -56,8 +57,19 @@ test('the definition declares the model-facing contract', () => {
 
   assert.equal(tool.name, TOOL_NAME)
   assert.match(tool.description, /sandboxed interpreter/)
-  assert.match(tool.description, /State persists between calls/)
+  assert.match(tool.description, /Monty, a Python 3.14 subset rather than CPython/)
+  assert.match(tool.description, /persist between calls/)
+  assert.ok(
+    tool.description.includes(`Importable modules: ${IMPORTABLE_MODULES.join(', ')}`),
+    'the description lists exactly the modules the tests verify',
+  )
+  assert.doesNotMatch(tool.description, /and more/)
+  assert.match(tool.description, /generator functions \(yield\)/)
+  assert.match(tool.description, /trailing expression's value is captured automatically/)
+  assert.match(tool.description, /Each snippet is type-checked/)
   assert.match(tool.description, /\/work/)
+  const code = (tool.parameters as { properties?: { code?: { description?: unknown } } }).properties?.code
+  assert.match(String(code?.description), /next line of the session's REPL/)
   const parameters = tool.parameters as Record<string, unknown>
   assert.equal(parameters['type'], 'object')
   assert.deepEqual(parameters['required'], ['code'])

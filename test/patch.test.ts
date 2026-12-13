@@ -60,7 +60,7 @@ test('the bundle declares its patch, exports, and runtime files', () => {
   for (const file of ['lib', 'cordis.patch.yml', 'locale/*.json', 'docs', 'icon.svg']) {
     assert.ok(manifest['files'].includes(file), `files must ship ${file}`)
   }
-  assert.equal(manifest['dependencies']['@pydantic/monty'], '^1.7.0')
+  assert.equal(manifest['dependencies']['@pydantic/monty'], '~1.7.0')
   assert.match(String(manifest['engines']['node']), />=22\.18/)
   assert.equal(manifest['engines']['dsh'], '^0.2.2-rc.5')
 })
@@ -96,6 +96,7 @@ test('the preset composition is persona, web, interpreter, compaction', () => {
   assert.equal(personaConfig?.['complete'], true, 'the persona replaces the whole system prompt')
   assert.equal(personaConfig?.['includeRuntimeContext'], false)
   assert.match(String(personaConfig?.['prefix']), /run_python/)
+  assert.match(String(personaConfig?.['prefix']), /Monty/)
 
   const web = plugins[1]
   const webConfig = web?.config as Record<string, unknown> | undefined

@@ -6,7 +6,7 @@ ChatDSH 不加工作区、不加文件系统工具、不加 shell，也不接管
 
 ## 安装
 
-要求：DSH `0.2.2-rc.5` 或更新（`engines.dsh`）、Node.js 22.18 或更新，平台为 macOS（arm64/x64）、Linux（x64/arm64，glibc 或 musl）或 Windows（x64）。Python 解释器按平台以可选依赖分发，`npm install` 会自动选对。
+要求：DSH `0.2.2-rc.5` 或更新（`engines.dsh`）、Node.js 22.18 或更新，平台为 macOS（arm64/x64）、Linux（x64/arm64，glibc 或 musl）或 Windows（x64）。Python 解释器按平台以可选依赖分发，`npm install` 会自动选对；它钉在 Monty `1.7.x`，因为模型看到的说明描述的就是这个版本的模块集与语法。
 
 在本仓库里：
 
@@ -28,7 +28,7 @@ plugin_manager  action: install_bundle  target: /absolute/path/to/ChatDSH
 |---|---|
 | Persona | 完整的 system prompt：回答问题、用网络、用 Python 计算。替换部署 persona 与所有工具说明段。 |
 | `tool-web` | `web_search` 与 `web_fetch`。 |
-| 解释器 | `run_python`，本 bundle 自带的沙箱 Python。 |
+| 解释器 | `run_python`，跑在 Monty 上、执行前做类型检查的 Python。 |
 | Compaction | 历史压缩、`/compact` 与工具结果裁剪，与 standard 预设相同。 |
 
 其余能力刻意没有：没有 `bash`/`pwsh`，没有 `read`/`write`/`edit`/`glob`/`grep`，没有技能、子代理、规划、目标、待办、`ask_user_question`。其他已装 bundle 在 Host 级注册的工具也会按 agent 收窄掉，所以 Chat 会话恰好只看得见这三个工具——无论会话是创建时就选了 Chat，还是在新建会话页上切过去的（机制见 `docs/DETAIL.zh.md`）。
@@ -45,7 +45,9 @@ Python 跑在 Monty 的 worker 进程里，不在 Host 里：
 
 - **同一会话内状态跨调用保留**：变量、函数、类、import 都在。每次调用相当于 REPL 的下一句，所以可以分步搭起计算，而不是每次重来。
 - **`/work` 是会话私有临时目录**，也是工作目录：`open('notes.txt', 'w')` 写的是 `/work/notes.txt`，`pathlib`、`csv`、`json` 看到的是同一批文件。文件跨调用保留，会话结束时删除。
-- **碰不到宿主**：没有网络、没有 `pip`、没有第三方包、没有子进程、看不到文件系统其他地方。标准库可用部分组成：`json`、`re`、`math`、`statistics`、`random`、`collections`、`itertools`、`functools`、`datetime`、`pathlib`、`csv`、`hashlib`、`base64`、`typing` 等。
+- **是 Monty，不是 CPython**：解释器是 [Monty](https://pydantic.dev/docs/monty/) 沙箱，属于 Python 3.14 的子集。标准库模块恰好是：`annotationlib`、`asyncio`、`base64`、`binascii`、`bisect`、`collections`、`colorsys`、`copy`、`csv`、`dataclasses`、`datetime`、`decimal`、`fnmatch`、`functools`、`hashlib`、`itertools`、`json`、`keyword`、`math`、`os`、`os.path`、`pathlib`、`posixpath`、`random`、`re`、`stat`、`statistics`、`sys`、`time`、`tomllib`、`typing`、`unicodedata`。其他标准库模块与第三方包都会抛 `ModuleNotFoundError`；没有网络、没有 `pip`、没有子进程，也看不到文件系统的其他地方。写在 `/work` 里的 `.py` 文件可以按模块名 import，且 import 会被缓存，所以改完源码重跑要用 `exec(open('/work/helpers.py').read())`。
+- **执行前先做类型检查**：每个 snippet 都过 Monty 自带的 `ty` 检查。被拒的 snippet 不执行，诊断（`run_python.py:行:列: error[规则] …`）回给模型去改。检查器看不见运行时才出现的名字——`exec`、`__init__` 外赋的属性、`from __future__ import annotations`——所以只因这类名字/import 被拒、或只是 warning 级提示的 snippet，会跳过检查重跑，照常执行。
+- **Monty 1.7 的解析器会拒绝少数写法**：生成器函数（`yield`）、方法装饰器（`@classmethod`、`@staticmethod`、`@property`）、`super()`、元类、异常组（`except*`）、PEP 695 类型别名、`async for`、`@=`。推导式、生成器表达式、`async`/`await`、`match`、dataclasses 可用；模型写到被拒的写法时，工具会点名是哪个构造。
 - **输出**：`print` 的文字原样返回，末尾表达式以 `[result]` 行返回；什么都没打印且返回 `None` 时回 `(no output)`。
 - **失败**返回 Python traceback，会话仍可继续。超过执行或内存预算的调用会说明原因；必须杀掉 worker 的情况会在下次调用重建，并说明变量与 import 已丢失、`/work` 保留。
 
@@ -99,9 +101,9 @@ npm test             # 先构建，再用 node --test 跑 TypeScript 测试
 npm pack --dry-run
 ```
 
-测试导入的是构建后的 `lib/`，所以跑的就是 profile 实际加载的代码。测试需要 Node 22.18+（类型剥离）；覆盖配置校验、Python 值格式化、patch 与清单、以及真实解释器会话（状态、`/work`、失败、限额、清理）。
+测试导入的是构建后的 `lib/`，所以跑的就是 profile 实际加载的代码。测试需要 Node 22.18+（类型剥离）；覆盖配置校验、Python 值格式化、patch 与清单、对照实际安装版本的 Monty 子集事实、以及真实解释器会话（状态、`/work`、类型检查、失败、限额、清理）。
 
-源码结构：`src/interpreter.ts` 管 worker 池与会话状态，`src/tool.ts` 是模型可见的工具定义，`src/restrict.ts` 做按 agent 的工具收窄，`src/format.ts` 负责 Python 值的渲染，`src/config.ts` 是这一行的配置，`src/contracts.ts` 从已发布的包里推导 Harness 的契约类型（只是开发依赖——运行时它们从 DSH 安装里解析）。
+源码结构：`src/interpreter.ts` 管 worker 池、类型检查与会话状态，`src/tool.ts` 是模型可见的工具定义，`src/monty-subset.ts` 是工具定义与测试共用的子集事实，`src/restrict.ts` 做按 agent 的工具收窄，`src/format.ts` 负责 Python 值的渲染，`src/config.ts` 是这一行的配置，`src/contracts.ts` 从已发布的包里推导 Harness 的契约类型（只是开发依赖——运行时它们从 DSH 安装里解析）。
 
 CI 在 Node 22.18 与 24 上跑测试、做类型检查，并在 `lib/` 与 `src/` 不一致时失败。
 

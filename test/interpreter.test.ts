@@ -127,10 +127,99 @@ test('Python failures return a traceback and keep the session usable', async t =
   )
   await assert.rejects(
     () => interpreter.run('session-errors', 'def ('),
-    /Python syntax error:/,
+    /Python syntax error/,
   )
   const after = await interpreter.run('session-errors', 'kept')
   assert.equal(after.text, '[result] 7')
+})
+
+test('a type error is reported before the snippet runs and keeps the session', async t => {
+  const { ctx } = createContext()
+  const interpreter = createInterpreter(ctx, FAST)
+  t.after(() => interpreter.dispose())
+  await interpreter.run('session-typed', 'kept = 1')
+
+  await assert.rejects(
+    () => interpreter.run('session-typed', 'def f(value: int) -> str:\n    return value\nf(1)'),
+    /Type check failed, so the snippet did not run:[\s\S]*invalid-return-type/,
+  )
+  const after = await interpreter.run('session-typed', 'kept')
+  assert.equal(after.text, '[result] 1')
+})
+
+test('names created by exec stay reachable in later calls', async t => {
+  const { ctx } = createContext()
+  const interpreter = createInterpreter(ctx, FAST)
+  t.after(() => interpreter.dispose())
+
+  await interpreter.run('session-dynamic', 'exec("def double(x):\\n    return x * 2")')
+  const result = await interpreter.run('session-dynamic', 'double(21)')
+  assert.equal(result.text, '[result] 42')
+})
+
+test('attributes assigned outside __init__ stay usable', async t => {
+  const { ctx } = createContext()
+  const interpreter = createInterpreter(ctx, FAST)
+  t.after(() => interpreter.dispose())
+
+  const result = await interpreter.run('session-attrs', 'class C:\n    pass\nc = C()\nc.v = 8\nc.v')
+  assert.equal(result.text, '[result] 8')
+})
+
+test('a snippet only the checker cannot resolve still runs', async t => {
+  const { ctx } = createContext()
+  const interpreter = createInterpreter(ctx, FAST)
+  t.after(() => interpreter.dispose())
+
+  // Valid Python that Monty's stubs reject: the fallback re-runs it unchecked.
+  const result = await interpreter.run(
+    'session-future',
+    'from __future__ import annotations\ndef f(x: int) -> int:\n    return x\nf(2)',
+  )
+  assert.equal(result.text, '[result] 2')
+})
+
+test('an unavailable module is reported as a Python import failure', async t => {
+  const { ctx } = createContext()
+  const interpreter = createInterpreter(ctx, FAST)
+  t.after(() => interpreter.dispose())
+
+  await assert.rejects(
+    () => interpreter.run('session-import', 'import enum'),
+    /ModuleNotFoundError[\s\S]*enum/,
+  )
+})
+
+test('a parser limitation names the construct and says nothing ran', async t => {
+  const { ctx } = createContext()
+  const interpreter = createInterpreter(ctx, FAST)
+  t.after(() => interpreter.dispose())
+
+  await assert.rejects(
+    () => interpreter.run('session-parser', 'def gen():\n    yield 1'),
+    /Monty, the Python subset this tool runs, does not support yield expressions; nothing was executed/,
+  )
+})
+
+test('a warning-level diagnostic does not stop a snippet', async t => {
+  const { ctx } = createContext()
+  const interpreter = createInterpreter(ctx, FAST)
+  t.after(() => interpreter.dispose())
+
+  // ty warns about the unused directive; warnings must never block code.
+  const result = await interpreter.run('session-warning', 'x = 1  # type: ignore\nx')
+  assert.equal(result.text, '[result] 1')
+})
+
+test('a decorator the parser rejects reports the limitation', async t => {
+  const { ctx } = createContext()
+  const interpreter = createInterpreter(ctx, FAST)
+  t.after(() => interpreter.dispose())
+
+  await assert.rejects(
+    () => interpreter.run('session-decorator', 'class C:\n    @classmethod\n    def make(cls):\n        return cls()\nC.make()'),
+    /does not support method decorators \(classmethod\/staticmethod\/property\)/,
+  )
 })
 
 test('output beyond the cap is truncated and reported', async t => {

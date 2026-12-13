@@ -22,6 +22,7 @@ import type { Monty, MontySession } from '@pydantic/monty'
 import type { MountDir } from '@pydantic/monty/node'
 import type { InterpreterConfig } from './config.js'
 import { renderPythonValue, truncateText } from './format.js'
+import { TYPE_CHECK_FALLBACK_RULES } from './monty-subset.js'
 
 /** The Monty entry point namespace, imported lazily. */
 type MontyCore = typeof import('@pydantic/monty')
@@ -43,6 +44,12 @@ const TEARDOWN_DEADLINE_MS = 5000
 
 /** Name of the Python module a traceback reports. */
 const SCRIPT_NAME = 'run_python.py'
+
+/** Longest type-checker diagnostic text handed to the model, in characters. */
+const TYPE_CHECK_DIAGNOSTICS_MAX_CHARS = 6000
+
+/** Rule codes whose diagnostics may describe dynamically created names, not mistakes. */
+const TYPE_CHECK_FALLBACK: ReadonlySet<string> = new Set(TYPE_CHECK_FALLBACK_RULES)
 
 /** Canonical output of one successful call. */
 export interface RunPythonOutput {
@@ -146,6 +153,58 @@ function removeDir(dir: string): void {
  */
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Read the rule codes out of a type-checker diagnostic block.
+ *
+ * The checkout renders diagnostics in ty's `concise` format, where every line
+ * starts with `<script>:<line>:<column>: error[<rule>] …` (or `warning[…]`); a
+ * rendering without any `error[…]` line is advisory only when it also carries
+ * warnings, so an unrecognised format stays a definitive failure.
+ * @param diagnostics - rendered `MontyTypingError` text.
+ * @returns the distinct rule codes, in first-seen order.
+ */
+function typeCheckRuleCodes(diagnostics: string): readonly string[] {
+  const codes: string[] = []
+  for (const match of diagnostics.matchAll(/\berror\[([a-z0-9-]+)\]/g)) {
+    const code = match[1]
+    if (code !== undefined && !codes.includes(code)) codes.push(code)
+  }
+  return codes
+}
+
+/**
+ * Test whether a rejected snippet carries only advisory diagnostics.
+ *
+ * `exec`, attributes assigned outside `__init__`, and `from __future__ import
+ * annotations` all work at run time but are invisible to Monty's stubs.
+ * Warnings are advisory too: ty reports `unused-awaitable`,
+ * `unused-type-ignore-comment` and similar at warning severity, and Monty
+ * still raises, so such a block must not stop a snippet from running. An
+ * unrecognised rendering (no rule code at all) is not advisory.
+ * @param diagnostics - rendered `MontyTypingError` text.
+ * @returns whether the block may describe working code.
+ */
+function isAdvisoryRejection(diagnostics: string): boolean {
+  const codes = typeCheckRuleCodes(diagnostics)
+  if (codes.length === 0) return /\bwarning\[[a-z0-9-]+\]/.test(diagnostics)
+  return codes.every(code => TYPE_CHECK_FALLBACK.has(code))
+}
+
+/**
+ * Read the construct a parser rejection names.
+ * @param error - failure thrown by the binding.
+ * @param core - the loaded Monty namespace.
+ * @returns the construct Monty cannot parse, or undefined for other failures.
+ */
+function parserLimitation(error: unknown, core: MontyCore): string | undefined {
+  if (!(error instanceof core.MontyRuntimeError) && !(error instanceof core.MontySyntaxError)) return undefined
+  const message = error.exception.message
+  const unsupported = /monty syntax parser does not yet support (.+)/i.exec(message)
+  if (unsupported?.[1] !== undefined) return unsupported[1]
+  const syntax = /(.+?) is not yet supported/i.exec(message)
+  return syntax?.[1]
 }
 
 /**
@@ -348,6 +407,10 @@ export function createInterpreter(ctx: Context, config: InterpreterConfig): Inte
           maxRecursionDepth: 1000,
         },
         scriptName: SCRIPT_NAME,
+        // Check every snippet before it runs, and render the diagnostics in
+        // ty's concise form so a rejected snippet reads as fixable lines.
+        typeCheck: true,
+        typeCheckFormat: 'concise',
       })
       return { sessionId, dir, mount, session, released: false }
     } catch (error) {
@@ -388,6 +451,7 @@ export function createInterpreter(ctx: Context, config: InterpreterConfig): Inte
    * @param code - Python source.
    * @param printCallback - output sink.
    * @param signal - caller cancellation.
+   * @param skipTypeCheck - run the snippet without the type check.
    * @returns the trailing expression value.
    */
   function feed(
@@ -395,8 +459,10 @@ export function createInterpreter(ctx: Context, config: InterpreterConfig): Inte
     code: string,
     printCallback: (stream: 'stdout' | 'stderr', text: string) => void,
     signal: AbortSignal | undefined,
+    skipTypeCheck: boolean,
   ): Promise<unknown> {
-    const running = state.session.feedRun(code, { mount: state.mount, printCallback })
+    if (signal?.aborted === true) return Promise.reject(abortError())
+    const running = state.session.feedRun(code, { mount: state.mount, printCallback, skipTypeCheck })
     if (signal === undefined) return running
     return new Promise<unknown>((resolve, reject) => {
       let settled = false
@@ -445,6 +511,25 @@ export function createInterpreter(ctx: Context, config: InterpreterConfig): Inte
         `The Python interpreter was stopped after ${config.requestTimeoutSeconds}s without finishing, or it crashed; its state was reset. Variables and imports are gone, files under ${WORK_PATH} are kept.`,
         `detail: ${details}`))
     }
+    if (core !== undefined && error instanceof core.MontyTypingError) {
+      // ty's rendering ends with a blank line; drop it so the message does not
+      // grow a gap between the diagnostics and the advice.
+      const diagnostics = truncateText(error.display(), TYPE_CHECK_DIAGNOSTICS_MAX_CHARS).replace(/\n+$/, '')
+      const codes = typeCheckRuleCodes(diagnostics)
+      // The checker reports unparsable code as `invalid-syntax`; say so, since
+      // that is what the model sees in CPython too.
+      if (codes.length > 0 && codes.every(code => code === 'invalid-syntax')) {
+        return new Error(joinSections(capture, `Python syntax error (the snippet did not run):\n${diagnostics}`))
+      }
+      return new Error(joinSections(capture,
+        `Type check failed, so the snippet did not run:\n${diagnostics}`,
+        'Fix the reported lines and call run_python again.'))
+    }
+    const limitation = core === undefined ? undefined : parserLimitation(error, core)
+    if (limitation !== undefined) {
+      return new Error(joinSections(capture,
+        `Monty, the Python subset this tool runs, does not support ${limitation}; nothing was executed. Rewrite the code without it.`))
+    }
     if (core !== undefined && error instanceof core.MontyRuntimeError) {
       const typeName = error.exception?.typeName ?? ''
       const table = error.display('traceback')
@@ -456,10 +541,7 @@ export function createInterpreter(ctx: Context, config: InterpreterConfig): Inte
       return new Error(joinSections(capture, 'Python raised an exception:', table))
     }
     if (core !== undefined && error instanceof core.MontySyntaxError) {
-      return new Error(joinSections(capture, 'Python syntax error:', error.display('traceback')))
-    }
-    if (core !== undefined && error instanceof core.MontyTypingError) {
-      return new Error(joinSections(capture, 'Python type check failed:', error.display()))
+      return new Error(joinSections(capture, `Python syntax error (the snippet did not run):\n${error.display('traceback')}`))
     }
     if (error instanceof Error && error.name === 'TimeoutError') {
       return new Error(joinSections(capture,
@@ -499,10 +581,25 @@ export function createInterpreter(ctx: Context, config: InterpreterConfig): Inte
       capture[stream] = next
     }
 
-    let value: unknown
+    let value: unknown = undefined
+    const core = modules?.core
     try {
-      value = await feed(state, code, printCallback, signal)
+      value = await feed(state, code, printCallback, signal, false)
     } catch (error) {
+      if (core !== undefined && error instanceof core.MontyTypingError && isAdvisoryRejection(error.display())) {
+        // Monty's stubs cannot see names created at run time (`exec`, attributes
+        // assigned outside `__init__`, `from __future__ import annotations`) and
+        // ty's warnings are style advice, so a rejection made only of those is
+        // retried without the check rather than reported as a mistake.
+        if (signal?.aborted === true || state.released) throw abortError()
+        ctx.logger.debug('chatdsh: type checking only flagged names, imports, or warnings; running the snippet unchecked')
+        try {
+          value = await feed(state, code, printCallback, signal, true)
+        } catch (retryError) {
+          throw failureOf(retryError, state, signal, capture)
+        }
+        return { text: successText(capture, value) }
+      }
       throw failureOf(error, state, signal, capture)
     }
     return { text: successText(capture, value) }

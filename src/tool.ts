@@ -13,6 +13,7 @@
 import type { Interpreter, RunPythonOutput } from './interpreter.js'
 import type { ToolCallView, ToolDefinition, ToolOutputContent, ToolOutputValue, ToolRunContext } from './contracts.js'
 import type { InterpreterConfig } from './config.js'
+import { IMPORTABLE_MODULES, MONTY_MISSING_CONSTRUCTS } from './monty-subset.js'
 
 /** Model-facing tool name. */
 export const TOOL_NAME = 'run_python' as const
@@ -37,17 +38,19 @@ function humanBytes(bytes: number): string {
  */
 function descriptionOf(config: InterpreterConfig): string {
   return [
-    'Run Python code in a sandboxed interpreter and return what the code prints.',
+    "Run Python code in a sandboxed interpreter and return what it printed plus the value of its last expression.",
     '',
-    'The interpreter supports a substantial subset of the Python standard library (json, re, math, statistics, collections, itertools, functools, datetime, pathlib, csv, hashlib, base64, typing, and more). It has no third-party packages, no pip, no network access, no subprocesses, and no access to the host filesystem.',
+    'The interpreter is Monty, a Python 3.14 subset rather than CPython. State is REPL-style: variables, functions, classes, and imports persist between calls of one session, so build a computation up across calls.',
     '',
-    'State persists between calls in the same session: variables, functions, classes, and imports stay available, so build up a computation across calls instead of repeating it. The session has a private temporary directory mounted at /work, which is also the working directory; open(\'notes.txt\', \'w\') and Path(\'notes.txt\') reach /work/notes.txt. Files under /work survive between calls and are deleted when the session ends.',
+    `Importable modules: ${IMPORTABLE_MODULES.join(', ')}. Other standard-library modules raise ModuleNotFoundError, as do third-party packages: there is no pip, no network, no subprocesses, and no host filesystem. A .py file in /work imports by its module name.`,
     '',
-    'Everything written to a file must be re-read to take effect: `import` caches a module, so after rewriting /work/helpers.py run exec(open(\'/work/helpers.py\').read()) instead of importing it again.',
+    `Monty lacks a few common constructs: ${MONTY_MISSING_CONSTRUCTS.join(', ')}. Rewrite without them; comprehensions, generator expressions, async/await, match, and dataclasses do work.`,
     '',
-    'Output: printed text is returned as-is; a trailing expression is returned on a [result] line; a call that prints nothing and returns None answers "(no output)". Print the values you need — a bare expression value is only returned when it is the last line.',
+    "/work is this session's private directory and the working directory, so open('notes.txt', 'w') and Path('notes.txt') reach /work/notes.txt. Files there persist between calls and are deleted when the session ends. An imported module is cached, so after editing /work/helpers.py use exec(open('/work/helpers.py').read()) to run the new source instead of importing it again.",
     '',
-    `Limits per call: ${config.feedTimeoutSeconds}s of execution, ${humanBytes(config.maxMemoryBytes)} of memory, ${config.maxOutputChars} characters of output. Failures return a Python traceback and leave the session state intact; a call stopped for exceeding a limit says so. Use web_search and web_fetch for anything that needs the internet.`,
+    "A trailing expression's value is captured automatically and returned on a [result] line — no print() needed. print() is for progress output only; its text comes back first, and a call that prints nothing and returns None answers \"(no output)\".",
+    '',
+    `Each snippet is type-checked first: when the checker finds a real error the snippet does not run and its diagnostics come back instead, so fix the reported lines and call run_python again. Limits per call: ${config.feedTimeoutSeconds}s of execution, ${humanBytes(config.maxMemoryBytes)} of memory, ${config.maxOutputChars} characters of output. Failures return a Python traceback and leave the session usable. Use web_search and web_fetch for anything that needs the internet.`,
   ].join('\n')
 }
 
@@ -107,7 +110,7 @@ export function createRunPythonTool(interpreter: Interpreter, config: Interprete
       properties: {
         code: {
           type: 'string',
-          description: 'Python source to execute. Its printed output and trailing expression value are returned.',
+          description: "Python source to run as the next line of the session's REPL. Its printed output and trailing expression value are returned.",
         },
       },
       required: ['code'],

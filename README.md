@@ -6,7 +6,7 @@ ChatDSH adds no workspace, no filesystem tools, no shell, and no third-party plu
 
 ## Install
 
-Requirements: DSH `0.2.2-rc.5` or newer (`engines.dsh`), Node.js 22.18 or newer, and one of macOS (arm64/x64), Linux (x64/arm64, glibc or musl), or Windows (x64). The Python interpreter ships as platform packages, so `npm install` selects the right one automatically.
+Requirements: DSH `0.2.2-rc.5` or newer (`engines.dsh`), Node.js 22.18 or newer, and one of macOS (arm64/x64), Linux (x64/arm64, glibc or musl), or Windows (x64). The Python interpreter ships as platform packages, so `npm install` selects the right one automatically; it is pinned to Monty `1.7.x` because the model's instructions describe that release's module set and syntax.
 
 From the repository:
 
@@ -28,7 +28,7 @@ The bundle appears in **Plugins** and `Chat` joins the preset roster of every ne
 |---|---|
 | Persona | A complete system prompt: answer questions, use the web, use Python for computation. It replaces the deployment persona and every tool-instruction section. |
 | `tool-web` | `web_search` and `web_fetch`. |
-| Interpreter | `run_python`, this bundle's sandboxed Python interpreter. |
+| Interpreter | `run_python`, a type-checked Python interpreter running on Monty. |
 | Compaction | History compaction, `/compact`, and tool-result pruning, as in the standard preset. |
 
 Everything else is absent on purpose: no `bash`/`pwsh`, no `read`/`write`/`edit`/`glob`/`grep`, no skills, no subagents, no planning, no goal, no todo list, no `ask_user_question`. Tools that other installed bundles register at Host level are narrowed away per agent too, so a Chat agent sees exactly those three tools — whether the session was created with Chat already selected or switched to Chat on the new-session composer (see `docs/DETAIL.md`).
@@ -45,7 +45,9 @@ Python runs inside a Monty worker process, not in the Host:
 
 - **State persists between calls** of one session: variables, functions, classes, and imports stay available. Each call is the next statement of a REPL, so build a computation up instead of repeating it.
 - **`/work` is the session's private temporary directory** and its working directory: `open('notes.txt', 'w')` writes `/work/notes.txt`, `pathlib`, `csv`, and `json` see the same files. Files survive between calls and are deleted when the session ends.
-- **No host access.** No network, no `pip`, no third-party packages, no subprocesses, no access to the rest of the filesystem. The standard library subset includes `json`, `re`, `math`, `statistics`, `random`, `collections`, `itertools`, `functools`, `datetime`, `pathlib`, `csv`, `hashlib`, `base64`, `typing`, and more.
+- **Monty, not CPython.** The interpreter is a [Monty](https://pydantic.dev/docs/monty/) sandbox — a Python 3.14 subset. Its standard-library modules are exactly: `annotationlib`, `asyncio`, `base64`, `binascii`, `bisect`, `collections`, `colorsys`, `copy`, `csv`, `dataclasses`, `datetime`, `decimal`, `fnmatch`, `functools`, `hashlib`, `itertools`, `json`, `keyword`, `math`, `os`, `os.path`, `pathlib`, `posixpath`, `random`, `re`, `stat`, `statistics`, `sys`, `time`, `tomllib`, `typing`, `unicodedata`. Other standard-library modules raise `ModuleNotFoundError`, as do third-party packages; there is no network, no `pip`, no subprocess, and no access to the rest of the filesystem. A `.py` file written under `/work` imports by module name, and that import is cached, so re-running edited source means `exec(open('/work/helpers.py').read())`.
+- **Type checked before it runs.** Every snippet goes through the `ty` checker bundled with Monty. A rejected snippet does not execute, and the diagnostics (`run_python.py:line:column: error[rule] …`) go back to the model to fix. The checker cannot see names created at run time — `exec`, attributes assigned outside `__init__`, `from __future__ import annotations` — so a rejection that is only about such names or imports, or that is a warning-level advisory, is retried without the check and still runs.
+- **Monty 1.7's parser rejects a few constructs** the model may reach for: generator functions (`yield`), method decorators (`@classmethod`, `@staticmethod`, `@property`), `super()`, metaclasses, exception groups (`except*`), PEP 695 type aliases, `async for`, and `@=`. Comprehensions, generator expressions, `async`/`await`, `match`, and dataclasses work; the tool names the construct when one of the others is tried.
 - **Output**: printed text is returned as-is, a trailing expression on a `[result]` line, and a call that prints nothing and returns `None` answers `(no output)`.
 - **Failures** return a Python traceback and leave the session usable. A call stopped for exceeding the execution or memory budget says so; a worker that had to be killed is replaced on the next call, which then reports that variables and imports were lost while `/work` was kept.
 
@@ -99,9 +101,9 @@ npm test             # builds, then node --test over the TypeScript suite
 npm pack --dry-run
 ```
 
-Tests import the built `lib/`, so they exercise exactly what a profile loads. They need Node 22.18+ (type stripping); the suite covers config validation, Python value formatting, the patch and manifest, and real interpreter sessions (state, `/work`, failures, limits, teardown).
+Tests import the built `lib/`, so they exercise exactly what a profile loads. They need Node 22.18+ (type stripping); the suite covers config validation, Python value formatting, the patch and manifest, the Monty subset facts against the installed release, and real interpreter sessions (state, `/work`, type checking, failures, limits, teardown).
 
-Source layout: `src/interpreter.ts` owns the worker pool and per-session state, `src/tool.ts` the model-facing definition, `src/restrict.ts` the per-agent tool narrowing, `src/format.ts` the Python value rendering, `src/config.ts` the row config, and `src/contracts.ts` derives the Harness contract types from the published packages (development dependencies only — at run time they resolve from the DSH installation).
+Source layout: `src/interpreter.ts` owns the worker pool, type checking, and per-session state, `src/tool.ts` the model-facing definition, `src/monty-subset.ts` the subset facts that definition and the tests share, `src/restrict.ts` the per-agent tool narrowing, `src/format.ts` the Python value rendering, `src/config.ts` the row config, and `src/contracts.ts` derives the Harness contract types from the published packages (development dependencies only — at run time they resolve from the DSH installation).
 
 CI runs the suite on Node 22.18 and 24, type-checks, and fails when `lib/` is out of date with `src/`.
 
